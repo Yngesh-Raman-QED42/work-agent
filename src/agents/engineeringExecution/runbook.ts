@@ -15,11 +15,11 @@ import { writeExecutionState } from './executionState.js';
 import type { ClaudeCodeRunner, RunOutcome } from './claudeRunner.js';
 import type { GitOps, AssetFile } from './gitOps.js';
 import type { ExecutionResult, RepoInfo, TaskContext } from './models.js';
-import { repoFullName } from './models.js';
+import { repoFullName, baseRemote, baseRef, pushRemote, pushRepoFullName, isGitHubIssueTask } from './models.js';
 import type { PullRequestCreator } from './prOps.js';
 import { buildImplementationPrompt } from './prompt.js';
 import type { AutonomyPolicy } from './policy.js';
-import { resolveRepo } from './repoResolver.js';
+import { resolveRepo, prScreenshotsEnabled } from './repoResolver.js';
 import { selectTask } from './selector.js';
 import { WorktreeManager, materializeRealNodeModules } from './worktree.js';
 import { formatMinutes } from '../workLog/timeEntry.js';
@@ -224,7 +224,9 @@ export async function startExecution(deps: StartExecutionDeps): Promise<StartExe
     }
   }
 
-  if (deps.assetBranchGitHub) {
+  // A fork's asset branches live in the fork while the PRs that link them
+  // live upstream, which this cleanup doesn't pair up, so it's skipped there.
+  if (deps.assetBranchGitHub && !repo.fork) {
     try {
       const decisions = await cleanupAssetBranches([repoFullName(repo)], deps.assetBranchGitHub);
       const deleted = decisions.filter((d) => d.action === 'deleted');
@@ -237,17 +239,33 @@ export async function startExecution(deps: StartExecutionDeps): Promise<StartExe
     }
   }
 
-  report(`Selected ${task.key}. Creating an isolated git worktree off ${repo.defaultBranch}...`);
+  const setup = config.github.repoSetup?.[repoFullName(repo)];
+  report(
+    `Selected ${task.key}. Creating an isolated git worktree off ${baseRef(repo)}` +
+      `${setup?.installCommand ? ` and installing dependencies (${setup.installCommand.join(' ')})` : ''}...`,
+  );
   const wtManager = deps.worktreeManagerFactory ? deps.worktreeManagerFactory(repo.localPath) : new WorktreeManager(repo.localPath);
-  const worktreePath = await wtManager.create(task.key.toLowerCase(), repo.defaultBranch);
-  await audit.log('execution_worktree_created', { path: worktreePath, base_branch: repo.defaultBranch });
+  let worktreePath: string;
+  try {
+    worktreePath = await wtManager.create(task.key.toLowerCase(), repo.defaultBranch, {
+      baseRemote: baseRemote(repo),
+      installCommand: setup?.installCommand,
+    });
+  } catch (err) {
+    // e.g. a failed dependency install: the task never really started.
+    await audit.log('execution_worktree_failed', { key: task.key, error: String(err) });
+    await upsertTask(db, task.key, { status: 'failed' });
+    throw err;
+  }
+  await audit.log('execution_worktree_created', { path: worktreePath, base_branch: baseRef(repo) });
   await upsertTask(db, task.key, { repo: repoFullName(repo), worktreePath, status: 'implementing' });
   report(`Worktree ready at ${worktreePath}.`);
 
   // Best-effort, same as the screenshot step: real work is genuinely
   // starting now, so the ticket should say so — but a Jira hiccup here
-  // must never stop the worktree that's already been created.
-  if (deps.getIssueUpdater) {
+  // must never stop the worktree that's already been created. A GitHub-issue
+  // ticket has no Jira issue to move, so nothing is written for it.
+  if (deps.getIssueUpdater && !isGitHubIssueTask(task)) {
     const updater = deps.getIssueUpdater();
     try {
       const movedTo = await updater.transitionToStatus(task.key, IN_PROGRESS_STATUS_CANDIDATES);
@@ -268,8 +286,11 @@ export async function startExecution(deps: StartExecutionDeps): Promise<StartExe
   const figmaReferences = await collectFigmaReferences(task, worktreePath, audit, deps.figmaClientFactory);
   if (figmaReferences.length > 0) report(`Found ${figmaReferences.length} linked Figma design reference(s).`);
 
-  const previewRecipe = await resolvePreviewRecipe(config.github.previewRecipes[repoFullName(repo)], repo.localPath);
-  const prompt = buildImplementationPrompt(task, worktreePath, previewRecipe, figmaReferences);
+  // No screenshot recipe in the prompt when the PR mustn't carry screenshots.
+  const previewRecipe = prScreenshotsEnabled(config, repo)
+    ? await resolvePreviewRecipe(config.github.previewRecipes[repoFullName(repo)], repo.localPath)
+    : null;
+  const prompt = buildImplementationPrompt(task, worktreePath, previewRecipe, figmaReferences, setup?.implementationNotes);
 
   return { status: 'started', task, repo, worktreePath, prompt, startedAt, reasons: [], backendSync };
 }
@@ -300,6 +321,10 @@ export interface FinishExecutionDeps {
   screenshotCapture?: ScreenshotCapture;
   getIssueUpdater?: () => JiraIssueUpdater;
   onProgress?: (message: string) => void;
+  // PR (and commit) title. Defaults to "<KEY>: <summary>" for a Jira ticket
+  // and to the issue's own title for a GitHub issue, whose repo usually has
+  // its own title convention (exec-finish --title).
+  title?: string;
 }
 
 export async function finishExecution(deps: FinishExecutionDeps): Promise<ExecutionResult> {
@@ -345,12 +370,18 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
   report(describeCodeReview(review.record));
 
   report('Implementation reported done. Independently re-running tests/lint/typecheck/build (can take a few minutes)...');
-  const checks = await runChecks(worktreePath, deps.checkCommands ?? DEFAULT_COMMANDS, undefined, deps.checkRetries);
+  const configuredChecks = config.github.repoSetup?.[repoFullName(repo)]?.checkCommands?.map(
+    (c) => [c.name, c.command] as [string, string[]],
+  );
+  const checks = await runChecks(worktreePath, deps.checkCommands ?? configuredChecks ?? DEFAULT_COMMANDS, undefined, deps.checkRetries);
   await audit.log('execution_checks_run', { results: checks.map((c) => ({ name: c.name, passed: c.passed })) });
   await upsertTask(db, task.key, { status: 'checking', validationStatus: checks });
   report(`Checks: ${checks.map((c) => `${c.name}=${c.passed ? 'pass' : 'FAIL'}`).join(', ')}`);
 
-  const diffStat = await gitOps.diffStat(worktreePath, `origin/${repo.defaultBranch}`);
+  // Against the commit the worktree started from, not the remote ref itself:
+  // a later fetch (another exec-start on the same clone) moves the ref, and
+  // every upstream commit since would otherwise count as part of this change.
+  const diffStat = await gitOps.diffStat(worktreePath, await gitOps.mergeBase(worktreePath, baseRef(repo)));
   const gateDecision = evaluateGate(checks, diffStat, deps.gateConfig);
   await audit.log('execution_gate_decision', { proceed: gateDecision.proceed, reasons: gateDecision.reasons });
 
@@ -385,7 +416,9 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
   // never block the PR, but it must not be silently invisible either.
   let screenshotError: string | undefined;
   report('Gate passed. Checking for a screenshot/GIF to capture...');
-  const previewRecipe = await resolvePreviewRecipe(config.github.previewRecipes[repoFullName(repo)], repo.localPath);
+  const previewRecipe = prScreenshotsEnabled(config, repo)
+    ? await resolvePreviewRecipe(config.github.previewRecipes[repoFullName(repo)], repo.localPath)
+    : null;
   if (previewRecipe) {
     const steps = await readScreenshotSteps(worktreePath);
     if (steps) {
@@ -426,7 +459,7 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
         if (files.length > 0) {
           const assetsBranch = `work-agent/screenshots/${task.key.toLowerCase()}`;
           try {
-            await gitOps.publishAssetBranch(worktreePath, assetsBranch, files);
+            await gitOps.publishAssetBranch(worktreePath, assetsBranch, files, pushRemote(repo));
             // github.com/OWNER/REPO/raw/REF/PATH, not
             // raw.githubusercontent.com/OWNER/REPO/REF/PATH — the latter is
             // a separate, cookie-less origin that 404s on anything but a
@@ -435,7 +468,7 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
             // github.com/.../raw/... alias is same-origin with the PR page
             // itself, so it works under the viewer's normal session
             // regardless of repo visibility.
-            const rawBase = `https://github.com/${repoFullName(repo)}/raw/${assetsBranch}`;
+            const rawBase = `https://github.com/${pushRepoFullName(repo)}/raw/${assetsBranch}`;
             assetUrls = Object.fromEntries(files.map((f) => [f.name, `${rawBase}/${f.name}`]));
             await audit.log('execution_screenshot_assets_published', { key: task.key, branch: assetsBranch, count: files.length });
           } catch (err) {
@@ -472,7 +505,9 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
   report('Branching, committing, and pushing...');
   const branchName = `work-agent/${task.key.toLowerCase()}`;
   await gitOps.createBranch(worktreePath, branchName);
-  const commitMessage = `${task.key}: ${task.summary}\n\n${outcome.summary}`;
+  const fromGitHubIssue = isGitHubIssueTask(task);
+  const title = deps.title?.trim() || (fromGitHubIssue ? task.summary : `${task.key}: ${task.summary}`);
+  const commitMessage = `${title}\n\n${outcome.summary}`;
   const committed = await gitOps.commitAll(worktreePath, commitMessage);
   if (!committed) {
     const reason = 'implementation reported success but produced no file changes';
@@ -493,7 +528,7 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
     return { status: 'stopped_ambiguous', task, checks, reasons: [reason], worktreePath };
   }
 
-  await gitOps.push(worktreePath, branchName);
+  await gitOps.push(worktreePath, branchName, pushRemote(repo));
   await audit.log('execution_pushed', { branch: branchName });
   await upsertTask(db, task.key, { branch: branchName, status: 'monitoring' });
 
@@ -513,14 +548,17 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
     task.subtasks && task.subtasks.length > 0
       ? `\n**Covers sub-tasks:** ${task.subtasks.map((s) => `[${s.key}](${s.url})`).join(', ')}\n`
       : '';
-  const prBody =
-    `Fixes [${task.key}](${task.url}).\n\n` +
-    `**Summary of changes:** ${outcome.summary}\n\n` +
-    `**Checks:** ${checksLine}\n` +
-    subtasksLine +
-    gifBlock +
-    screenshotsBlock;
-  const prUrl = await prCreator.createPr(repo, branchName, `${task.key}: ${task.summary}`, prBody, asDraft);
+  // A GitHub issue's PR goes to that repo's own maintainers: it closes the
+  // issue the way their repo expects and reads like any contributor's PR.
+  const prBody = fromGitHubIssue
+    ? `Closes #${task.issueNumber}\n\n${outcome.summary}\n` + gifBlock + screenshotsBlock
+    : `Fixes [${task.key}](${task.url}).\n\n` +
+      `**Summary of changes:** ${outcome.summary}\n\n` +
+      `**Checks:** ${checksLine}\n` +
+      subtasksLine +
+      gifBlock +
+      screenshotsBlock;
+  const prUrl = await prCreator.createPr(repo, branchName, title, prBody, asDraft);
   await audit.log('execution_pr_opened', { url: prUrl });
   await upsertTask(db, task.key, { prUrl });
   report(`PR opened: ${prUrl}`);
@@ -528,7 +566,7 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
   // Best-effort, same as the screenshot step and the start-of-work status
   // move above — the PR is already open regardless of whether either of
   // these succeeds, so a Jira hiccup here must never undo or block it.
-  if (deps.getIssueUpdater) {
+  if (deps.getIssueUpdater && !fromGitHubIssue) {
     const updater = deps.getIssueUpdater();
     try {
       await updater.addComment(task.key, outcome.summary, [
@@ -570,21 +608,24 @@ export async function finishExecution(deps: FinishExecutionDeps): Promise<Execut
 
   // Real elapsed wall-clock time, from task selection to draft PR — never
   // an estimate. Logging it to Jira is still gated behind your approval:
-  // this only files the request, it never posts on its own.
-  const elapsedMinutes = Math.max(1, Math.round((Date.now() - startedAt.getTime()) / 60_000));
-  await new ApprovalsStore(db).file({
-    id: `exec-log-time:${task.key}`,
-    source: 'engineering_execution',
-    action: 'log_execution_time',
-    target: task.key,
-    targetUrl: task.url,
-    context: { taskKey: task.key, minutes: elapsedMinutes, taskSummary: task.summary, workSummary: outcome.summary, prUrl },
-    reasoning: `Work Agent spent ${formatMinutes(elapsedMinutes)} autonomously implementing this ticket (worktree creation through draft PR) — real elapsed time, not an estimate.`,
-    riskLevel: 'low',
-    consequenceIfApproved: `Logs ${formatMinutes(elapsedMinutes)} as a real Jira worklog on ${task.key}, visible on your timesheet.`,
-    recommendedAction: 'Approve to log this time on Jira, or reject if you\'d rather log it yourself.',
-  });
-  await audit.log('execution_time_pending_approval', { key: task.key, minutes: elapsedMinutes });
+  // this only files the request, it never posts on its own. A GitHub issue
+  // has no Jira ticket to log against, so nothing is filed for one.
+  if (!fromGitHubIssue) {
+    const elapsedMinutes = Math.max(1, Math.round((Date.now() - startedAt.getTime()) / 60_000));
+    await new ApprovalsStore(db).file({
+      id: `exec-log-time:${task.key}`,
+      source: 'engineering_execution',
+      action: 'log_execution_time',
+      target: task.key,
+      targetUrl: task.url,
+      context: { taskKey: task.key, minutes: elapsedMinutes, taskSummary: task.summary, workSummary: outcome.summary, prUrl },
+      reasoning: `Work Agent spent ${formatMinutes(elapsedMinutes)} autonomously implementing this ticket (worktree creation through draft PR) — real elapsed time, not an estimate.`,
+      riskLevel: 'low',
+      consequenceIfApproved: `Logs ${formatMinutes(elapsedMinutes)} as a real Jira worklog on ${task.key}, visible on your timesheet.`,
+      recommendedAction: 'Approve to log this time on Jira, or reject if you\'d rather log it yourself.',
+    });
+    await audit.log('execution_time_pending_approval', { key: task.key, minutes: elapsedMinutes });
+  }
 
   return {
     status: 'opened_pr',

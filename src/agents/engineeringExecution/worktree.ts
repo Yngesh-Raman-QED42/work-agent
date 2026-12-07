@@ -52,16 +52,29 @@ export class WorktreeManager {
     private worktreesRoot: string = join(tmpdir(), 'work-agent-worktrees'),
   ) {}
 
-  async create(nameHint: string, defaultBranch = 'main'): Promise<string> {
+  /**
+   * @param opts.baseRemote The remote to base the worktree on ("origin" by
+   * default; "upstream" for a fork, whose own copy of the default branch is
+   * usually behind).
+   * @param opts.installCommand Runs inside the new worktree instead of
+   * symlinking the clone's node_modules (config.github.repoSetup), for
+   * workspaces whose per-package node_modules are relative symlinks.
+   */
+  async create(
+    nameHint: string,
+    defaultBranch = 'main',
+    opts: { baseRemote?: string; installCommand?: string[] } = {},
+  ): Promise<string> {
     if (!existsSync(this.worktreesRoot)) mkdirSync(this.worktreesRoot, { recursive: true });
     const path = mkdtempSync(join(this.worktreesRoot, `${nameHint}-`));
+    const remote = opts.baseRemote ?? 'origin';
 
-    await runOrThrow(['git', 'fetch', 'origin', defaultBranch], { cwd: this.repoLocalPath, timeoutMs: 120_000 });
-    await runOrThrow(['git', 'worktree', 'add', '--detach', path, `origin/${defaultBranch}`], {
+    await runOrThrow(['git', 'fetch', remote, defaultBranch], { cwd: this.repoLocalPath, timeoutMs: 120_000 });
+    await runOrThrow(['git', 'worktree', 'add', '--detach', path, `${remote}/${defaultBranch}`], {
       cwd: this.repoLocalPath,
       timeoutMs: 120_000,
     });
-    await this.ensureDependencies(path);
+    await this.installDependencies(path, opts.installCommand);
     await this.copyEnvFiles(path);
     return path;
   }
@@ -69,18 +82,40 @@ export class WorktreeManager {
   /** Checks out an EXISTING remote branch (e.g. a PR branch) directly,
    * rather than a fresh detached HEAD off the default branch — used by PR
    * Monitoring to push follow-up commits onto an already-open PR. */
-  async createForBranch(nameHint: string, branchName: string): Promise<string> {
+  async createForBranch(
+    nameHint: string,
+    branchName: string,
+    opts: { remote?: string; installCommand?: string[] } = {},
+  ): Promise<string> {
     if (!existsSync(this.worktreesRoot)) mkdirSync(this.worktreesRoot, { recursive: true });
     const path = mkdtempSync(join(this.worktreesRoot, `${nameHint}-`));
+    const remote = opts.remote ?? 'origin'; // where the PR branch lives: a fork's own remote for a fork
 
-    await runOrThrow(['git', 'fetch', 'origin', branchName], { cwd: this.repoLocalPath, timeoutMs: 120_000 });
-    await runOrThrow(['git', 'worktree', 'add', path, `origin/${branchName}`, '-B', branchName], {
+    await runOrThrow(['git', 'fetch', remote, branchName], { cwd: this.repoLocalPath, timeoutMs: 120_000 });
+    await runOrThrow(['git', 'worktree', 'add', path, `${remote}/${branchName}`, '-B', branchName], {
       cwd: this.repoLocalPath,
       timeoutMs: 120_000,
     });
-    await this.ensureDependencies(path);
+    await this.installDependencies(path, opts.installCommand);
     await this.copyEnvFiles(path);
     return path;
+  }
+
+  /** The repo's own install command when it has one (config.github.repoSetup),
+   * else the shared node_modules symlink. A failed install removes the
+   * half-built worktree before rethrowing, so nothing is left registered. */
+  private async installDependencies(path: string, installCommand?: string[]): Promise<void> {
+    if (!installCommand) {
+      await this.ensureDependencies(path);
+      return;
+    }
+    try {
+      await runOrThrow(installCommand, { cwd: path, timeoutMs: 900_000 });
+    } catch (err) {
+      await this.remove(path);
+      await rm(path, { recursive: true, force: true });
+      throw new Error(`installing dependencies in the new worktree failed (${installCommand.join(' ')}); the worktree was removed.\n${String(err)}`);
+    }
   }
 
   /**

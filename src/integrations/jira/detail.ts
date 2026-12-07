@@ -21,6 +21,16 @@ export interface TaskContext {
   // or empty for an ordinary Task/Bug — every existing caller that only
   // ever dealt with a single ticket keeps working unchanged.
   subtasks?: TaskContext[];
+  // Where the ticket lives. Absent means Jira (every ticket before GitHub
+  // issues existed). 'github' is an issue of the mapped repo itself (see
+  // config.github.githubIssueProjects): nothing is ever written to Jira for
+  // it, and `issueNumber` is its number in that repo.
+  source?: 'jira' | 'github';
+  issueNumber?: number;
+}
+
+export function isGitHubIssueTask(task: TaskContext): boolean {
+  return task.source === 'github';
 }
 
 export function taskFullText(task: TaskContext): string {

@@ -1298,3 +1298,154 @@ describe('finishExecution requires the implementer to have run /code-review', ()
     expect(result.status).toBe('stopped_needs_code_review');
   });
 });
+
+describe('a GitHub issue of a forked open-source repo (githubIssueProjects + forks + repoSetup)', () => {
+  function forkConfig(): WorkAgentConfig {
+    const base = configWithRepo();
+    return {
+      ...base,
+      github: {
+        ...base.github,
+        repoMap: { OSS: 'org/repo' },
+        githubIssueProjects: ['OSS'],
+        forks: { 'org/repo': { owner: 'me', remote: 'origin', baseRemote: 'upstream' } },
+        repoSetup: {
+          'org/repo': {
+            installCommand: ['pnpm', 'install'],
+            checkCommands: [{ name: 'configured', command: ['true'] }],
+            implementationNotes: 'Titles are conventional commits.',
+          },
+        },
+      },
+    };
+  }
+  const issue = () =>
+    makeTask('OSS-42', { project: 'OSS', source: 'github', issueNumber: 42, summary: 'Select loses focus', url: 'https://github.com/org/repo/issues/42' });
+
+  class RecordingWorktreeManager extends FakeWorktreeManager {
+    opts: unknown[] = [];
+    override async create(nameHint: string, _defaultBranch?: string, opts?: unknown): Promise<string> {
+      this.opts.push(opts);
+      return super.create(nameHint);
+    }
+  }
+
+  it('starts off the upstream remote with the repo install command and its notes in the prompt, and never writes to Jira', async () => {
+    handle = await createTestDb();
+    const wt = new RecordingWorktreeManager();
+    const issueUpdater = new MockJiraIssueUpdater({});
+    const started = await startExecution({
+      db: handle.db,
+      config: forkConfig(),
+      candidates: [issue()],
+      policy: new AutonomyPolicy(),
+      worktreeManagerFactory: () => wt,
+      getIssueUpdater: () => issueUpdater,
+    });
+
+    expect(started.status).toBe('started');
+    expect(started.repo!.fork).toEqual({ owner: 'me', remote: 'origin', baseRemote: 'upstream' });
+    expect(wt.opts).toEqual([{ baseRemote: 'upstream', installCommand: ['pnpm', 'install'] }]);
+    expect(started.prompt).toContain('GitHub issue');
+    expect(started.prompt).toContain('Issue: #42');
+    expect(started.prompt).toContain('Titles are conventional commits.');
+    expect(issueUpdater.transitionAttempts).toEqual([]);
+  });
+
+  it('finishes on the fork: configured checks, diff against upstream, push to the fork, PR from me:<branch> that closes the issue, no Jira writes or time approval', async () => {
+    handle = await createTestDb();
+    const issueUpdater = new MockJiraIssueUpdater({});
+    const started = await startExecution({
+      db: handle.db,
+      config: forkConfig(),
+      candidates: [issue()],
+      policy: new AutonomyPolicy(),
+      worktreeManagerFactory: () => new FakeWorktreeManager(),
+    });
+    const gitOps = new MockGitOps();
+    const prCreator = new MockPullRequestCreator();
+    const result = await finishExecution({
+      db: handle.db,
+      config: forkConfig(),
+      task: started.task!,
+      repo: started.repo!,
+      worktreePath: started.worktreePath!,
+      startedAt: started.startedAt!,
+      outcome: { success: true, summary: 'Keeps focus on the trigger when the select opens from the keyboard.' },
+      gitOps,
+      prCreator,
+      getIssueUpdater: () => issueUpdater,
+      title: 'fix(select): keep focus when opened from the keyboard',
+    });
+
+    expect(result.status).toBe('opened_pr');
+    expect(result.checks.map((c) => c.name)).toEqual(['configured']);
+    expect(gitOps.calls).toContainEqual(['diffStat', started.worktreePath, 'upstream/main']);
+    expect(gitOps.calls).toContainEqual(['push', started.worktreePath, 'work-agent/oss-42']);
+    expect(gitOps.calls).toContainEqual([
+      'commitAll',
+      started.worktreePath,
+      'fix(select): keep focus when opened from the keyboard\n\nKeeps focus on the trigger when the select opens from the keyboard.',
+    ]);
+    expect(prCreator.calls).toHaveLength(1);
+    expect(prCreator.calls[0]).toMatchObject({
+      repo: 'org/repo',
+      head: 'me:work-agent/oss-42',
+      title: 'fix(select): keep focus when opened from the keyboard',
+    });
+    expect(prCreator.calls[0]!.body.startsWith('Closes #42\n\nKeeps focus')).toBe(true);
+    expect(prCreator.calls[0]!.body).not.toContain('Checks:');
+    expect(issueUpdater.comments).toEqual([]);
+    expect(issueUpdater.transitionAttempts).toEqual([]);
+    expect(await new ApprovalsStore(handle.db).get('exec-log-time:OSS-42')).toBeUndefined();
+  });
+
+  async function finishWithSteps(config: WorkAgentConfig) {
+    handle = await createTestDb();
+    config.github.previewRecipes = { 'org/repo': { startCommand: ['node', '-e', ''], port: 4321, readyPath: '/', readyTimeoutMs: 5000, env: {} } };
+    const started = await startExecution({
+      db: handle.db,
+      config,
+      candidates: [issue()],
+      policy: new AutonomyPolicy(),
+      worktreeManagerFactory: () => new FakeWorktreeManager(),
+    });
+    // As if the implementer wrote steps anyway: they must still be ignored when screenshots are off.
+    writeFileSync(join(started.worktreePath!, SCREENSHOT_STEPS_PATH), JSON.stringify([{ label: 'select', path: '/' }]));
+    const gitOps = new MockGitOps();
+    const prCreator = new MockPullRequestCreator();
+    const capture = new MockScreenshotCapture();
+    await finishExecution({
+      db: handle.db,
+      config,
+      task: started.task!,
+      repo: started.repo!,
+      worktreePath: started.worktreePath!,
+      startedAt: started.startedAt!,
+      outcome: { success: true, summary: 'done' },
+      gitOps,
+      prCreator,
+      screenshotCapture: capture,
+      title: 'fix(select): x',
+    });
+    return { started, gitOps, prCreator, capture };
+  }
+
+  it("a fork's PR carries no screenshots by default: no recipe in the prompt, no capture, no assets branch", async () => {
+    const { started, gitOps, prCreator, capture } = await finishWithSteps(forkConfig());
+    expect(started.prompt).not.toContain(SCREENSHOT_STEPS_PATH);
+    expect(capture.calls).toEqual([]);
+    expect(gitOps.calls.find((c) => c[0] === 'publishAssetBranch')).toBeUndefined();
+    expect(prCreator.calls[0]!.body).not.toContain('Screenshots');
+    expect(prCreator.calls[0]!.body).toBe('Closes #42\n\ndone\n');
+  });
+
+  it("with repoSetup.prScreenshots: true (the project's guide asks for them), screenshots go to the fork and link from the fork's own URL", async () => {
+    const config = forkConfig();
+    config.github.repoSetup!['org/repo']!.prScreenshots = true;
+    const { started, gitOps, prCreator } = await finishWithSteps(config);
+    expect(started.prompt).toContain(SCREENSHOT_STEPS_PATH);
+    expect(gitOps.calls.find((c) => c[0] === 'publishAssetBranch')).toBeDefined();
+    expect(prCreator.calls[0]!.body).toContain('https://github.com/me/repo/raw/work-agent/screenshots/oss-42/');
+  });
+});

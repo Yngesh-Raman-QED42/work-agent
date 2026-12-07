@@ -60,6 +60,66 @@ describe('git plumbing (real git, throwaway scratch repo, never touches any real
     expect(after).toBe(before);
   });
 
+  it('a fork: the worktree is based on the upstream remote, runs the install command instead of symlinking, and pushes go to the fork remote only', async () => {
+    // The local clone's "origin" is the fork (stale); "upstream" is the real repo, one commit ahead.
+    const upstreamRemote = join(root, 'upstream.git');
+    run(['git', 'clone', '--bare', bareRemote, upstreamRemote], root);
+    const upstreamWork = join(root, 'upstream-work');
+    run(['git', 'clone', '-b', 'main', upstreamRemote, upstreamWork], root);
+    run(['git', 'config', 'user.email', 'test@example.com'], upstreamWork);
+    run(['git', 'config', 'user.name', 'Test'], upstreamWork);
+    writeFileSync(join(upstreamWork, 'NEW_UPSTREAM.md'), 'only upstream has this\n');
+    run(['git', 'add', '-A'], upstreamWork);
+    run(['git', 'commit', '-m', 'upstream-only commit'], upstreamWork);
+    run(['git', 'push', 'origin', 'main'], upstreamWork);
+    run(['git', 'remote', 'add', 'upstream', upstreamRemote], localRepo);
+    mkdirSync(join(localRepo, 'node_modules'));
+    writeFileSync(join(localRepo, 'package.json'), '{}');
+
+    const path = await manager.create('fork-task', 'main', {
+      baseRemote: 'upstream',
+      installCommand: ['node', '-e', "require('fs').writeFileSync('installed.txt', 'yes')"],
+    });
+    expect(existsSync(join(path, 'NEW_UPSTREAM.md'))).toBe(true);
+    expect(readFileSync(join(path, 'installed.txt'), 'utf-8')).toBe('yes');
+    expect(existsSync(join(path, 'node_modules'))).toBe(false); // never the clone's symlink
+
+    const ops = new GitCliOps();
+    await ops.createBranch(path, 'work-agent/fork-task');
+    writeFileSync(join(path, 'change.txt'), 'x\n');
+    rmSync(join(path, 'installed.txt'));
+    await ops.commitAll(path, 'fix(thing): a change');
+    await ops.push(path, 'work-agent/fork-task', 'origin');
+    expect(execFileSync('git', ['branch', '--list', 'work-agent/fork-task'], { cwd: bareRemote }).toString()).toContain('work-agent/fork-task');
+    expect(execFileSync('git', ['branch', '--list', 'work-agent/fork-task'], { cwd: upstreamRemote }).toString()).toBe('');
+  });
+
+  it('a failed install command removes the half-built worktree and says so', async () => {
+    await expect(manager.create('bad-install', 'main', { installCommand: ['node', '-e', 'process.exit(3)'] })).rejects.toThrow(
+      /installing dependencies in the new worktree failed/,
+    );
+    const listed = execFileSync('git', ['worktree', 'list'], { cwd: localRepo }).toString();
+    expect(listed).not.toContain('bad-install');
+    expect(existsSync(worktreesRoot) ? execFileSync('ls', [worktreesRoot]).toString().trim() : '').toBe('');
+  });
+
+  it('mergeBase pins the diff to where the worktree started, even after the remote ref moves on', async () => {
+    const path = await manager.create('pinned', 'main');
+    writeFileSync(join(path, 'mine.txt'), 'mine\n');
+    // Someone else's commit lands on the remote, and a later fetch moves origin/main.
+    writeFileSync(join(localRepo, 'theirs.txt'), 'theirs\n');
+    run(['git', 'add', '-A'], localRepo);
+    run(['git', 'commit', '-m', 'theirs'], localRepo);
+    run(['git', 'push', 'origin', 'main'], localRepo);
+    run(['git', 'fetch', 'origin'], localRepo);
+
+    const ops = new GitCliOps();
+    run(['git', 'add', '-A'], path); // diff --stat only lists tracked/staged paths
+    const stat = await ops.diffStat(path, await ops.mergeBase(path, 'origin/main'));
+    expect(stat).toContain('mine.txt');
+    expect(stat).not.toContain('theirs.txt');
+  });
+
   it('removing a worktree cleans it up', async () => {
     const path = await manager.create('test-task', 'main');
     await manager.remove(path);

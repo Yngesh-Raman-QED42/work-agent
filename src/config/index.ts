@@ -39,6 +39,56 @@ const ConfigSchema = z.object({
     repoLocalPaths: z.record(z.string(), z.string()).default({}),
     // Default branch per "owner/repo", if not "main".
     repoDefaultBranches: z.record(z.string(), z.string()).default({}),
+    // repoMap keys whose tickets are that repo's own GitHub issues, not Jira
+    // issues (e.g. an open-source project with no Jira at all). A key like
+    // "SHADCN-1234" then means issue #1234 of repoMap.SHADCN: exec-start reads
+    // it with `gh`, and nothing is ever written to Jira for it (no status
+    // moves, comments or worklog approval). See integrations/github/issueDetail.ts.
+    githubIssueProjects: z.array(z.string()).optional(),
+    // "owner/repo" -> the fork you contribute from, for a repo you can't push
+    // to. Work branches (and screenshot asset branches) are pushed to the
+    // fork's remote in the local clone, the worktree is based on the base
+    // remote's default branch (the fork's own copy is usually stale), and the
+    // PR is opened against "owner/repo" from "<fork owner>:<branch>".
+    forks: z
+      .record(
+        z.string(),
+        z.object({
+          owner: z.string(), // GitHub login/org that owns the fork, e.g. "jane-doe"
+          remote: z.string().default('origin'), // local remote that points at the fork (pushed to)
+          baseRemote: z.string().default('upstream'), // local remote that points at "owner/repo" (based on)
+        }),
+      )
+      .optional(),
+    // "owner/repo" -> how that repo installs dependencies, checks itself and
+    // what an implementer must know about its conventions. All optional: a
+    // repo without an entry keeps the defaults (a symlinked node_modules, the
+    // npm test/lint/typecheck/build checks in checks.ts, no extra notes).
+    repoSetup: z
+      .record(
+        z.string(),
+        z.object({
+          // Run inside each new worktree instead of symlinking the clone's
+          // node_modules: needed for pnpm/yarn workspaces, whose per-package
+          // node_modules are relative symlinks that break from another path.
+          installCommand: z.array(z.string()).min(1).optional(),
+          // Replaces the default checks exec-finish re-runs, in order.
+          checkCommands: z
+            .array(z.object({ name: z.string(), command: z.array(z.string()).min(1) }))
+            .min(1)
+            .optional(),
+          // Appended to the implementation prompt, e.g. commit conventions or
+          // files every change of a given kind must also touch.
+          implementationNotes: z.string().optional(),
+          // Whether the PR description gets screenshots/GIF (and an assets
+          // branch to host them). Default: on for your own repos, OFF for a
+          // repo contributed to from a fork (github.forks), where the
+          // project's own contributing guide decides what a PR contains. Set
+          // true only if that guide asks for screenshots.
+          prScreenshots: z.boolean().optional(),
+        }),
+      )
+      .optional(),
     // "owner/repo" -> the command that brings that repo's local backend up
     // to date (e.g. a frontend whose headless CMS runs in Docker: pull the
     // backend's latest dev branch, restart its containers, apply config).

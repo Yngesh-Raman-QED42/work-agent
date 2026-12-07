@@ -47,7 +47,10 @@ Dashboard + CLI              — read-only web view + `work-agent <command>`
 - A consequential communication draft (commitment/deadline/decision/client/conflict/sensitive) is
   **never** auto-sent, regardless of config.
 - Anything ambiguous (unmapped repo, sensitive keywords, explicit "hold" instructions, failing
-  checks, an implementer that stops itself) goes to the approval queue, not a guess.
+  checks, an implementer that stops itself) goes to the approval queue, not a guess. The
+  sensitive-keyword scan applies to unattended runs only: `exec-start` (a ticket a person chose,
+  whose PR a person reviews) skips it, since a substring scan refused ordinary tickets ("author"
+  matched "auth", "design tokens" matched "token"). Hold instructions still apply everywhere.
 - Work Log/Weekly Summary only ever report what was actually logged — no invented hours, no
   invented activity.
 
@@ -361,6 +364,31 @@ example:
       "timeoutMs": 900000,
       "onFailure": "warn",
       "description": "CMS backend (Docker)"
+    }
+  }
+  ```
+
+- **`github.githubIssueProjects`**, **`github.forks`**, **`github.repoSetup`** *(optional)* — for
+  an open-source repo you contribute to from a fork, with no Jira. List a `repoMap` key in
+  `githubIssueProjects` and its tickets become that repo's GitHub issues (`OSS-1234` is issue
+  #1234; `exec-start` also takes `owner/repo#1234` or the issue URL), read with `gh`, with nothing
+  ever written to Jira. `forks` says which local remote is your fork (pushed to) and which is the
+  real repo (worktrees are based on it); the PR opens upstream from `<owner>:<branch>` with
+  `Closes #1234`, titled by `exec-finish --title`. `repoSetup` gives the repo its own install
+  command (run in each worktree, e.g. for pnpm workspaces), its own checks in place of the npm
+  defaults, and conventions appended to the implementation prompt. Any repo can use `repoSetup`.
+  A fork's PR carries only what that project's own contributing guide asks for: pipeline extras
+  (today, screenshots/GIF in the description and the assets branch hosting them) are off for a
+  fork unless `"prScreenshots": true` says that project wants them; your own repos keep them on.
+  ```json
+  "repoMap": { "OSS": "upstream-org/repo" },
+  "githubIssueProjects": ["OSS"],
+  "forks": { "upstream-org/repo": { "owner": "your-login", "remote": "origin", "baseRemote": "upstream" } },
+  "repoSetup": {
+    "upstream-org/repo": {
+      "installCommand": ["pnpm", "install", "--frozen-lockfile"],
+      "checkCommands": [{ "name": "lint", "command": ["pnpm", "lint"] }],
+      "implementationNotes": "PR titles are conventional commits."
     }
   }
   ```

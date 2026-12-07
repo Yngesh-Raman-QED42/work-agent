@@ -14,8 +14,11 @@ export interface GitOps {
   createBranch(worktreePath: string, branchName: string): Promise<void>;
   /** Returns false if there was nothing to commit. */
   commitAll(worktreePath: string, message: string): Promise<boolean>;
-  push(worktreePath: string, branchName: string): Promise<void>;
+  /** Pushes to `remote` (default "origin"; a fork's own remote for a fork). */
+  push(worktreePath: string, branchName: string, remote?: string): Promise<void>;
   diffStat(worktreePath: string, baseRef: string): Promise<string>;
+  /** The commit HEAD forked from `ref` at (what a change is really compared against). */
+  mergeBase(worktreePath: string, ref: string): Promise<string>;
   /**
    * Publishes files as a standalone orphan branch — via git plumbing
    * directly against the object database, so it never touches the working
@@ -24,7 +27,7 @@ export interface GitOps {
    * (via raw.githubusercontent.com) without ever being part of the code
    * PR's own diff or commit history.
    */
-  publishAssetBranch(worktreePath: string, branchName: string, files: AssetFile[]): Promise<void>;
+  publishAssetBranch(worktreePath: string, branchName: string, files: AssetFile[], remote?: string): Promise<void>;
   /** Every untracked path (files and whole new directories alike) in the
    * worktree right now — used to detect files a dev server run created as
    * a runtime side effect (e.g. an on-disk avatar image cache) that were
@@ -46,8 +49,8 @@ export class GitCliOps implements GitOps {
     return true;
   }
 
-  async push(worktreePath: string, branchName: string): Promise<void> {
-    await runOrThrow(['git', 'push', '-u', 'origin', branchName], { cwd: worktreePath, timeoutMs: 180_000 });
+  async push(worktreePath: string, branchName: string, remote = 'origin'): Promise<void> {
+    await runOrThrow(['git', 'push', '-u', remote, branchName], { cwd: worktreePath, timeoutMs: 180_000 });
   }
 
   async diffStat(worktreePath: string, baseRef: string): Promise<string> {
@@ -55,7 +58,12 @@ export class GitCliOps implements GitOps {
     return result.output;
   }
 
-  async publishAssetBranch(worktreePath: string, branchName: string, files: AssetFile[]): Promise<void> {
+  async mergeBase(worktreePath: string, ref: string): Promise<string> {
+    const result = await runOrThrow(['git', 'merge-base', 'HEAD', ref], { cwd: worktreePath });
+    return result.output.trim();
+  }
+
+  async publishAssetBranch(worktreePath: string, branchName: string, files: AssetFile[], remote = 'origin'): Promise<void> {
     if (files.length === 0) return;
     const entries: string[] = [];
     for (const file of files) {
@@ -67,7 +75,7 @@ export class GitCliOps implements GitOps {
       ['git', 'commit-tree', tree.output.trim(), '-m', `Screenshots for ${branchName}`],
       { cwd: worktreePath },
     );
-    await runOrThrow(['git', 'push', 'origin', `${commit.output.trim()}:refs/heads/${branchName}`], {
+    await runOrThrow(['git', 'push', remote, `${commit.output.trim()}:refs/heads/${branchName}`], {
       cwd: worktreePath,
       timeoutMs: 180_000,
     });
@@ -104,8 +112,8 @@ export class MockGitOps implements GitOps {
     return this.hasChanges;
   }
 
-  async push(worktreePath: string, branchName: string): Promise<void> {
-    this.calls.push(['push', worktreePath, branchName]);
+  async push(worktreePath: string, branchName: string, remote?: string): Promise<void> {
+    this.calls.push(remote && remote !== 'origin' ? ['push', worktreePath, branchName, remote] : ['push', worktreePath, branchName]);
   }
 
   async diffStat(worktreePath: string, baseRef: string): Promise<string> {
@@ -113,8 +121,17 @@ export class MockGitOps implements GitOps {
     return this.fakeDiffStat;
   }
 
-  async publishAssetBranch(worktreePath: string, branchName: string, files: AssetFile[]): Promise<void> {
-    this.calls.push(['publishAssetBranch', worktreePath, branchName, files]);
+  /** Returns the ref unchanged, so tests see which remote ref was used. */
+  async mergeBase(_worktreePath: string, ref: string): Promise<string> {
+    return ref;
+  }
+
+  async publishAssetBranch(worktreePath: string, branchName: string, files: AssetFile[], remote?: string): Promise<void> {
+    this.calls.push(
+      remote && remote !== 'origin'
+        ? ['publishAssetBranch', worktreePath, branchName, files, remote]
+        : ['publishAssetBranch', worktreePath, branchName, files],
+    );
   }
 
   async listUntrackedFiles(worktreePath: string): Promise<string[]> {

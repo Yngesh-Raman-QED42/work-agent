@@ -19,7 +19,8 @@ export class GhCliPullRequestCreator implements PullRequestCreator {
     const cmd = [
       'gh', 'pr', 'create',
       '--repo', repoFullName(repo),
-      '--head', branch,
+      // A fork's branch lives in the fork, so the head names its owner.
+      '--head', repo.fork ? `${repo.fork.owner}:${branch}` : branch,
       '--base', repo.defaultBranch,
       ...(asDraft ? ['--draft'] : []),
       '--title', title,
@@ -32,10 +33,10 @@ export class GhCliPullRequestCreator implements PullRequestCreator {
 }
 
 export class MockPullRequestCreator implements PullRequestCreator {
-  calls: Array<{ repo: string; branch: string; title: string; body: string; asDraft: boolean }> = [];
+  calls: Array<{ repo: string; branch: string; title: string; body: string; asDraft: boolean; head?: string }> = [];
 
   async createPr(repo: RepoInfo, branch: string, title: string, body: string, asDraft: boolean): Promise<string> {
-    this.calls.push({ repo: repoFullName(repo), branch, title, body, asDraft });
+    this.calls.push({ repo: repoFullName(repo), branch, title, body, asDraft, ...(repo.fork ? { head: `${repo.fork.owner}:${branch}` } : {}) });
     return `https://github.com/${repoFullName(repo)}/pull/999`;
   }
 }

@@ -236,3 +236,17 @@ describe('AutonomyPolicy', () => {
     expect(policy.isEligible(task).eligible).toBe(true);
   });
 });
+
+describe('AutonomyPolicy — checkSensitiveKeywords: false (what exec-start uses)', () => {
+  const policy = new AutonomyPolicy({ checkSensitiveKeywords: false });
+
+  it('admits a ticket the keyword scan would refuse, including via a sub-task', () => {
+    expect(new AutonomyPolicy().isEligible(PERMISSION_BUG).eligible).toBe(false);
+    expect(policy.isEligible(PERMISSION_BUG).eligible).toBe(true);
+    expect(policy.isEligible(STORY_WITH_SENSITIVE_SUBTASK).eligible).toBe(true);
+  });
+
+  it('still refuses an explicit hold instruction', () => {
+    expect(policy.isEligible(ON_HOLD_TASK).eligible).toBe(false);
+  });
+});

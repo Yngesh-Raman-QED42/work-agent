@@ -4,7 +4,7 @@
 // working.
 import type { TaskContext } from '../../integrations/jira/detail.js';
 export type { JiraComment, TaskContext } from '../../integrations/jira/detail.js';
-export { taskFullText } from '../../integrations/jira/detail.js';
+export { taskFullText, isGitHubIssueTask } from '../../integrations/jira/detail.js';
 
 export interface RepoInfo {
   projectKey: string;
@@ -12,10 +12,33 @@ export interface RepoInfo {
   repo: string;
   localPath: string;
   defaultBranch: string;
+  // Set when this repo is contributed to from a fork (config.github.forks):
+  // branches go to the fork, the PR goes to owner/repo from "<fork.owner>:<branch>".
+  fork?: { owner: string; remote: string; baseRemote: string };
 }
 
 export function repoFullName(repo: RepoInfo): string {
   return `${repo.owner}/${repo.repo}`;
+}
+
+/** The local remote the work is based on: the upstream for a fork, else origin. */
+export function baseRemote(repo: RepoInfo): string {
+  return repo.fork?.baseRemote ?? 'origin';
+}
+
+/** The remote-tracking ref a change is compared against, e.g. "upstream/main". */
+export function baseRef(repo: RepoInfo): string {
+  return `${baseRemote(repo)}/${repo.defaultBranch}`;
+}
+
+/** The local remote work branches (and screenshot asset branches) are pushed to. */
+export function pushRemote(repo: RepoInfo): string {
+  return repo.fork?.remote ?? 'origin';
+}
+
+/** "owner/repo" of where pushed branches actually live: the fork, if there is one. */
+export function pushRepoFullName(repo: RepoInfo): string {
+  return repo.fork ? `${repo.fork.owner}/${repo.repo}` : repoFullName(repo);
 }
 
 export interface CheckResult {

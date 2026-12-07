@@ -1,4 +1,4 @@
-import type { TaskContext } from './models.js';
+import { isGitHubIssueTask, type TaskContext } from './models.js';
 import { SCREENSHOT_STEPS_PATH, type PreviewRecipe } from './screenshot.js';
 import type { FigmaDesignReference } from './figmaReference.js';
 import { codeReviewStep } from './codeReview.js';
@@ -12,8 +12,10 @@ export function buildImplementationPrompt(
   worktreePath: string,
   previewRecipe: PreviewRecipe | null = null,
   figmaReferences: FigmaDesignReference[] = [],
+  repoNotes?: string,
 ): string {
   const commentsBlock = commentsBlockFor(task);
+  const isGitHubIssue = isGitHubIssueTask(task);
   const subtasks = task.subtasks ?? [];
   const hasSubtasks = subtasks.length > 0;
 
@@ -104,7 +106,14 @@ non-visual change — skip it entirely rather than guessing at a page to screens
 sub-tasks below, as ONE coherent change in ONE isolated git worktree. This is deliberate: the
 sub-tasks build on each other and a story is the real unit of reviewable, testable work, not
 any one sub-task alone. Follow this order strictly:`
-    : `You are implementing exactly one Jira ticket in an isolated git worktree. Follow this order strictly:`;
+    : isGitHubIssue
+      ? `You are resolving exactly one GitHub issue of this repository in an isolated git worktree. Follow this order strictly:`
+      : `You are implementing exactly one Jira ticket in an isolated git worktree. Follow this order strictly:`;
+
+  // Repo-specific conventions from config.github.repoSetup (e.g. an open-source
+  // project's commit format, or files every change of some kind must touch).
+  const repoNotesBlock = repoNotes?.trim() ? `\n\nThis repository's own conventions (follow them):\n${repoNotes.trim()}` : '';
+  const ticketLabel = hasSubtasks ? 'Story' : isGitHubIssue ? 'Issue' : 'Ticket';
 
   return `${scopeLine}
 
@@ -130,7 +139,7 @@ Hard constraints:
 - If the ticket is ambiguous, or the fix requires a product/design decision you can't
   make from the ticket text alone, STOP and clearly say so instead of guessing.
 
-${hasSubtasks ? 'Story' : 'Ticket'}: ${task.key} (${task.issueType}, priority ${task.priority})
+${ticketLabel}: ${isGitHubIssue ? `#${task.issueNumber} (${task.issueType})` : `${task.key} (${task.issueType}, priority ${task.priority})`}
 URL: ${task.url}
 
 Summary: ${task.summary}
@@ -142,7 +151,7 @@ Comments:
 ${commentsBlock}
 ${subtasksBlock}
 ${figmaBlock}
-${screenshotBlock}
+${screenshotBlock}${repoNotesBlock}
 
 When you're done (or if you stopped early), give a final summary of exactly what you
 changed and why, and confirm the test/lint/typecheck/build results.

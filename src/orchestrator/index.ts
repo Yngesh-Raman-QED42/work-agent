@@ -119,6 +119,7 @@ export async function runOrchestratorCycle(deps: OrchestratorDeps): Promise<Orch
         await audit.log('orchestrator_pr_monitor_skipped', { repo, reason: 'no repoLocalPaths entry configured' });
         continue;
       }
+      const setup = deps.config.github.repoSetup?.[repo];
       const result = await monitorPr({
         db: deps.db,
         repo,
@@ -127,6 +128,9 @@ export async function runOrchestratorCycle(deps: OrchestratorDeps): Promise<Orch
         claudeRunner: deps.claudeRunner,
         gitOps: deps.gitOps,
         repoLocalPath: localPath,
+        branchRemote: deps.config.github.forks?.[repo]?.remote,
+        installCommand: setup?.installCommand,
+        checkCommands: setup?.checkCommands?.map((c) => [c.name, c.command] as [string, string[]]),
       });
       prMonitorResults.push(result);
     }

@@ -24,6 +24,15 @@ import { LiveJiraIssueUpdater } from './integrations/jira/issueUpdater.js';
 import { executionTasks } from './db/schema.js';
 import { eq } from 'drizzle-orm';
 import { cleanupAssetBranches, GhCliAssetBranchGitHub } from './agents/engineeringExecution/assetBranchCleanup.js';
+import { GhCliIssueReader, looksLikeGitHubIssue, parseGitHubIssueRef } from './integrations/github/issueDetail.js';
+import { isGitHubIssueTask } from './integrations/jira/detail.js';
+import type { WorkAgentConfig } from './config/index.js';
+
+/** A GitHub-issue ticket may be given as "SHADCN-12", "shadcn-ui/ui#12" or its
+ * URL; every form becomes the one key exec-start/exec-finish store it under. */
+function normalizeTicketKey(config: WorkAgentConfig, input: string): string {
+  return parseGitHubIssueRef(config, input)?.key ?? input;
+}
 
 function flagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -195,22 +204,30 @@ async function cmdLogDay(args: string[]) {
  * live session has to reconstruct from a prose description each time.
  */
 async function cmdExecStart(args: string[]) {
-  const key = args[0];
-  if (!key) {
-    console.error('Usage: work-agent exec-start <TICKET_KEY>');
+  if (!args[0]) {
+    console.error('Usage: work-agent exec-start <TICKET_KEY | owner/repo#N | GitHub issue URL>');
     process.exit(1);
   }
   const config = loadConfig();
   const db = getDb();
-  const jira = new LiveJiraConnector(); // throws a clear error if Jira creds aren't set — this needs real data
+  const key = normalizeTicketKey(config, args[0]);
+  if (looksLikeGitHubIssue(key)) {
+    console.error(`${args[0]} is a GitHub issue of a repo that isn't a GitHub-issue project: add its repoMap key to github.githubIssueProjects in work-agent.config.json.`);
+    process.exit(1);
+  }
 
-  const task = await jira.fetchIssueDetail(key);
+  // A GitHub-issue project's tickets are read from GitHub and never touch Jira.
+  const issueRef = parseGitHubIssueRef(config, key);
+  const task = issueRef
+    ? await new GhCliIssueReader().fetchIssueDetail(issueRef)
+    : await new LiveJiraConnector().fetchIssueDetail(key); // throws a clear error if Jira creds aren't set
   const started = await startExecution({
     db,
     config,
     candidates: [task],
-    policy: new AutonomyPolicy(),
-    getIssueUpdater: () => new LiveJiraIssueUpdater(),
+    // A person chose this ticket and reviews the PR: no sensitive-keyword scan here.
+    policy: new AutonomyPolicy({ checkSensitiveKeywords: false }),
+    ...(issueRef ? {} : { getIssueUpdater: () => new LiveJiraIssueUpdater() }),
     assetBranchGitHub: new GhCliAssetBranchGitHub(),
     onProgress: (msg) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`),
   });
@@ -231,7 +248,11 @@ async function cmdExecStart(args: string[]) {
   console.log(`Worktree ready: ${started.worktreePath}`);
   console.log(`\nImplement the ticket there now (inspect first, smallest change that satisfies it, run its own tests/lint/build as you go).`);
   console.log(`\n--- Prompt ---\n${started.prompt}\n--- end prompt ---`);
-  console.log(`\nWhen done: work-agent exec-finish ${key} --summary "<what you changed and why>"`);
+  console.log(
+    issueRef
+      ? `\nWhen done: work-agent exec-finish ${key} --title "<PR title, in the repo's own convention>" --summary "<what you changed and why>"`
+      : `\nWhen done: work-agent exec-finish ${key} --summary "<what you changed and why>"`,
+  );
   console.log(`If you have to stop early: work-agent exec-finish ${key} --failed "<why>"`);
 }
 
@@ -248,13 +269,13 @@ async function cmdCleanupAssetBranches(args: string[]) {
 }
 
 async function cmdExecFinish(args: string[]) {
-  const key = args[0];
-  if (!key) {
-    console.error('Usage: work-agent exec-finish <TICKET_KEY> (--summary "..." | --failed "...")');
+  if (!args[0]) {
+    console.error('Usage: work-agent exec-finish <TICKET_KEY> [--title "..."] (--summary "..." | --failed "...")');
     process.exit(1);
   }
   const config = loadConfig();
   const db = getDb();
+  const key = normalizeTicketKey(config, args[0]);
 
   const rows = await db.select().from(executionTasks).where(eq(executionTasks.id, key));
   const worktreePath = rows[0]?.worktreePath;
@@ -270,6 +291,14 @@ async function cmdExecFinish(args: string[]) {
 
   const failed = flagValue(args, '--failed');
   const summary = flagValue(args, '--summary');
+  const title = flagValue(args, '--title');
+  // A GitHub issue's PR goes to that repo's maintainers, whose repos usually
+  // have a title convention (e.g. "fix(button): ..."), so it's asked for
+  // before anything is checked or pushed rather than guessed.
+  if (!failed && isGitHubIssueTask(state.task) && !title?.trim()) {
+    console.error(`${key} is a GitHub issue: pass --title "<PR title in the repo's own convention>" as well as --summary.`);
+    process.exit(1);
+  }
   const outcome = failed ? { success: false, summary: failed } : { success: true, summary: summary ?? 'Implemented the requested change.' };
 
   const result = await finishExecution({
@@ -283,8 +312,9 @@ async function cmdExecFinish(args: string[]) {
     gitOps: new GitCliOps(),
     prCreator: new GhCliPullRequestCreator(),
     screenshotCapture: new PlaywrightScreenshotCapture(),
-    getIssueUpdater: () => new LiveJiraIssueUpdater(),
+    ...(isGitHubIssueTask(state.task) ? {} : { getIssueUpdater: () => new LiveJiraIssueUpdater() }),
     onProgress: (msg) => console.log(`[${new Date().toLocaleTimeString()}] ${msg}`),
+    title,
   });
 
   console.log(`Status: ${result.status}`);
@@ -293,7 +323,9 @@ async function cmdExecFinish(args: string[]) {
   if (result.screenshots?.length) console.log(`Screenshots: ${result.screenshots.length}${result.gifPath ? ' + GIF' : ''}`);
   if (result.screenshotError) console.log(`\nScreenshot capture failed (PR still opened without one):\n${result.screenshotError}`);
   if (result.reasons.length) console.log('Reasons:', result.reasons.join('; '));
-  if (result.status === 'opened_pr') console.log('\nA log_execution_time approval is now pending — review it with "work-agent approvals list".');
+  if (result.status === 'opened_pr' && !isGitHubIssueTask(state.task)) {
+    console.log('\nA log_execution_time approval is now pending — review it with "work-agent approvals list".');
+  }
   if (result.status === 'stopped_needs_code_review') process.exitCode = 1;
 }
 
@@ -350,7 +382,7 @@ async function main() {
     }
     default:
       console.error(
-        'Usage: work-agent <run [--mode auto|mock|live]|end-of-day|weekly-summary|status|log-time (--minutes <n>|--hours <n>) [--ticket KEY] [--jira]|log-day <plan.json> [--apply]|exec-start <KEY>|exec-finish <KEY> (--summary "..."|--failed "...")|cleanup-asset-branches [--dry-run]|approvals list|approvals approve <id>|approvals reject <id>>',
+        'Usage: work-agent <run [--mode auto|mock|live]|end-of-day|weekly-summary|status|log-time (--minutes <n>|--hours <n>) [--ticket KEY] [--jira]|log-day <plan.json> [--apply]|exec-start <KEY|owner/repo#N>|exec-finish <KEY> [--title "..."] (--summary "..."|--failed "...")|cleanup-asset-branches [--dry-run]|approvals list|approvals approve <id>|approvals reject <id>>',
       );
       process.exit(1);
   }

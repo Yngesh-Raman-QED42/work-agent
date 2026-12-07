@@ -48,6 +48,11 @@ export interface AutonomyPolicyConfig {
   allowedPriorities?: Set<string>;
   allowedStatuses?: Set<string>;
   minDescriptionLength?: number;
+  // false = skip the SENSITIVE_KEYWORDS scan. exec-start passes false: a
+  // person picked the ticket and reviews the PR, and a substring scan refuses
+  // ordinary tickets ("author" matches "auth", "design tokens" matches
+  // "token"). Explicit hold instructions are still honoured either way.
+  checkSensitiveKeywords?: boolean;
 }
 
 export interface EligibilityResult {
@@ -61,6 +66,7 @@ export class AutonomyPolicy {
   private allowedPriorities: Set<string>;
   private allowedStatuses: Set<string>;
   private minDescriptionLength: number;
+  private checkSensitiveKeywords: boolean;
 
   constructor(config: AutonomyPolicyConfig = {}) {
     this.allowedProjects = config.allowedProjects ?? new Set();
@@ -68,6 +74,7 @@ export class AutonomyPolicy {
     this.allowedPriorities = config.allowedPriorities ?? new Set(ALLOWED_PRIORITIES);
     this.allowedStatuses = config.allowedStatuses ?? new Set(ALLOWED_STATUSES);
     this.minDescriptionLength = config.minDescriptionLength ?? MIN_DESCRIPTION_LENGTH;
+    this.checkSensitiveKeywords = config.checkSensitiveKeywords ?? true;
   }
 
   isEligible(task: TaskContext): EligibilityResult {
@@ -102,7 +109,7 @@ export class AutonomyPolicy {
         }
       }
 
-      const hitKeywords = SENSITIVE_KEYWORDS.filter((kw) => text.toLowerCase().includes(kw));
+      const hitKeywords = this.checkSensitiveKeywords ? SENSITIVE_KEYWORDS.filter((kw) => text.toLowerCase().includes(kw)) : [];
       if (hitKeywords.length > 0) {
         return { eligible: false, reasons: [`touches sensitive area(s): ${[...new Set(hitKeywords)].sort().join(', ')}${where}`] };
       }
@@ -126,7 +133,7 @@ export class AutonomyPolicy {
         `priority ${task.priority} allowed`,
         `status ${task.status} allowed`,
         'no blocking instructions found',
-        'no sensitive keywords found',
+        this.checkSensitiveKeywords ? 'no sensitive keywords found' : 'sensitive-keyword scan off (exec-start)',
         task.subtasks && task.subtasks.length > 0
           ? `combined description length (story + ${task.subtasks.length} sub-task(s)) ${combinedDescriptionLength} chars, sufficient`
           : `description length ${combinedDescriptionLength} chars, sufficient`,

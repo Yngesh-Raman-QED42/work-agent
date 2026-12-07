@@ -22,6 +22,10 @@ export interface MonitorPrDeps {
   repoLocalPath: string;
   gateConfig?: GateConfig;
   checkCommands?: Array<[string, string[]]>;
+  // A fork's PR branch lives on the fork's own remote (config.github.forks);
+  // a pnpm-style workspace needs its own install (config.github.repoSetup).
+  branchRemote?: string;
+  installCommand?: string[];
   checkRetries?: number;
 }
 
@@ -111,7 +115,10 @@ export async function monitorPr(deps: MonitorPrDeps): Promise<MonitorResult> {
   // Every unresolved comment is straightforward — attempt to implement the fix
   // directly on the existing PR branch (no new branch, no new PR).
   const wtManager = deps.worktreeManagerFactory ? deps.worktreeManagerFactory() : new WorktreeManager(deps.repoLocalPath);
-  const worktreePath = await wtManager.createForBranch(`pr${pr.number}`, pr.branch);
+  const worktreePath = await wtManager.createForBranch(`pr${pr.number}`, pr.branch, {
+    remote: deps.branchRemote,
+    installCommand: deps.installCommand,
+  });
   await audit.log('pr_monitor_worktree_created', { path: worktreePath, branch: pr.branch });
 
   const feedbackList = straightforward.map((s) => `- ${s.comment.author}: ${s.comment.body}`).join('\n');
@@ -221,7 +228,7 @@ Report back: what you changed, and the test/lint/typecheck/build results.
     return { outcome: 'escalated', pr, reasons: ['implementation produced no changes'], worktreePath };
   }
 
-  await deps.gitOps.push(worktreePath, pr.branch);
+  await deps.gitOps.push(worktreePath, pr.branch, deps.branchRemote);
   await audit.log('pr_monitor_pushed_followup', { branch: pr.branch });
 
   return { outcome: 'auto_fix_pushed', pr, reasons: gateDecision.reasons, worktreePath };

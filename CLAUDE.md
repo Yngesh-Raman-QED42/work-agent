@@ -67,6 +67,21 @@ half-done or trying to patch around it.
 If either command errors or behaves unexpectedly, **stop and tell the user** what it actually
 said — don't work around it by doing the step manually instead.
 
+**GitHub-issue projects (open source, e.g. shadcn-ui/ui).** A project listed in
+`github.githubIssueProjects` has no Jira: its tickets are the repo's own GitHub issues, keyed like
+`SHADCN-1234` (issue #1234). `exec-start` also accepts `shadcn-ui/ui#1234` or the issue URL. The
+same two commands apply, with these differences, all handled by the commands themselves: the
+worktree is based on the upstream remote (`github.forks`), dependencies are installed with the
+repo's own command and checked with its own checks (`github.repoSetup`), the branch is pushed to
+the fork and the PR opened upstream from `<fork owner>:<branch>` with `Closes #N`, and nothing is
+written to Jira (no status moves, comments or time approval). `exec-finish` needs
+`--title "<conventional commit, e.g. fix(select): ...>"` as well as `--summary`. The PR carries
+only what the project's own contributing guide asks for: no screenshots/GIF or other pipeline
+extras unless `repoSetup.prScreenshots` is true for that repo (don't write a screenshot steps file;
+the prompt won't ask for one). Follow the repo
+conventions printed at the end of the prompt (changesets, every registry base, docs). Nothing in
+the code, changeset, title or summary may mention AI, Claude or automation.
+
 ## Any other change that becomes or updates a PR: `/code-review` first
 
 The same rule applies outside `exec-start`/`exec-finish`, for every project: resolving PR review
