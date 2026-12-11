@@ -11,7 +11,8 @@ work-agent.config.json
 
 # Runtime/session artifacts, not source
 .runtime/
-.claude/
+.claude/*
+!.claude/skills/
 
 # Real captured data from earlier prototype runs — never source
 legacy-python/data/
